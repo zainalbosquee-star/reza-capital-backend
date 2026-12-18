@@ -1,19 +1,34 @@
 import os
+import secrets
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import urlencode
 
-from fastapi import FastAPI
+import httpx
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
+CTRADER_REDIRECT_URI = os.getenv(
+    "CTRADER_REDIRECT_URI",
+    "https://reza-capital-backend.ethiodeploy.xyz/ctrader/callback",
+).strip()
+CTRADER_AUTH_URL = "https://id.ctrader.com/my/settings/openapi/grantingaccess/"
+CTRADER_TOKEN_URL = "https://openapi.ctrader.com/apps/token"
+
+# Temporary in-process OAuth state/token storage for initial connection testing.
+# Tokens are deliberately never returned by API responses.
+_pending_states = set()
+_oauth_session = {"connected": False, "access_token": None, "refresh_token": None, "expires_in": None}
 
 app = FastAPI(
     title="REZA CAPITAL Command Center API",
     version=APP_VERSION,
     description=(
-        "Read-only prototype backend. No broker connection, no live prices, "
-        "no AI provider, and no trade execution."
+        "Read-only cTrader OAuth connection prototype. No order placement, "
+        "modification, or closing endpoints are provided."
     ),
 )
 
@@ -49,38 +64,46 @@ class ManualObservation(BaseModel):
     observed_at: Optional[str] = Field(default=None, max_length=80)
     notes: str = Field(min_length=1, max_length=5000)
 
+
+def ctrader_credentials():
+    client_id = os.getenv("CTRADER_CLIENT_ID", "").strip()
+    client_secret = os.getenv("CTRADER_CLIENT_SECRET", "").strip()
+    if not client_id or not client_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="CTRADER_CLIENT_ID and CTRADER_CLIENT_SECRET must be set in hosting environment variables.",
+        )
+    return client_id, client_secret
+
+
 @app.get("/")
 def root():
     return {
         "app": "REZA CAPITAL Command Center",
         "status": "online",
         "version": APP_VERSION,
-        "mode": "free_cloud_prototype",
-        "notice": "No live broker data or AI model is connected.",
+        "mode": "ctrader_oauth_read_only_prototype",
+        "notice": "OAuth callback is available; account and live market data retrieval are not implemented yet.",
     }
 
 @app.get("/health")
 @app.get("/healthz")
 def health():
-    return {
-        "status": "ok",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
+    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}
 
 @app.get("/api/status")
 def status():
     return {
         "backend": "online",
-        "deployment_mode": "free_cloud_prototype",
-        "broker_connection": "not_connected",
+        "deployment_mode": "ctrader_oauth_read_only_prototype",
+        "broker_connection": "oauth_authorized_in_memory" if _oauth_session["connected"] else "not_connected",
+        "ctrader_oauth_callback": True,
         "live_market_data": False,
+        "account_data": False,
         "ai_provider_connected": False,
         "manual_observation_endpoint": True,
         "trading_execution": False,
-        "notice": (
-            "This backend only supports basic status, team listing, task preview, "
-            "and manual observation submission. It does not place, modify, or close trades."
-        ),
+        "notice": "OAuth authorization only. Tokens are held in memory and are lost when the service restarts. No trading actions are available.",
     }
 
 @app.get("/api/team")
@@ -109,8 +132,70 @@ def manual_observation(observation: ManualObservation):
         "timeframe": observation.timeframe,
         "observed_at": observation.observed_at,
         "notes_received": True,
-        "notice": (
-            "Observation acknowledged only; it is not saved permanently, "
-            "verified against live prices, or analyzed by an AI model."
-        ),
+        "notice": "Observation acknowledged only; it is not saved permanently, verified against live prices, or analyzed by an AI model.",
+    }
+
+@app.get("/api/ctrader/connect-url")
+def ctrader_connect_url():
+    client_id, _ = ctrader_credentials()
+    state = secrets.token_urlsafe(32)
+    _pending_states.add(state)
+    params = {
+        "client_id": client_id,
+        "redirect_uri": CTRADER_REDIRECT_URI,
+        "scope": "accounts",
+        "product": "web",
+        "state": state,
+    }
+    return {"authorization_url": f"{CTRADER_AUTH_URL}?{urlencode(params)}", "scope": "accounts", "read_only": True}
+
+@app.get("/ctrader/callback", response_class=HTMLResponse)
+async def ctrader_callback(code: Optional[str] = Query(default=None), state: Optional[str] = Query(default=None), error: Optional[str] = Query(default=None), error_description: Optional[str] = Query(default=None)):
+    if error:
+        return HTMLResponse(
+            f"<h2>cTrader authorization was not completed</h2><p>{error}: {error_description or 'No details provided'}</p>",
+            status_code=400,
+        )
+    if not code or not state or state not in _pending_states:
+        raise HTTPException(status_code=400, detail="Missing or invalid OAuth code/state. Start again from the backend connect URL.")
+    _pending_states.discard(state)
+    client_id, client_secret = ctrader_credentials()
+    params = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": CTRADER_REDIRECT_URI,
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get(CTRADER_TOKEN_URL, params=params, headers={"Accept": "application/json"})
+            response.raise_for_status()
+            token_data = response.json()
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(status_code=502, detail="Could not exchange cTrader authorization code. Check credentials and redirect URI, then retry.")
+    if not token_data.get("accessToken") or not token_data.get("refreshToken"):
+        raise HTTPException(status_code=502, detail="cTrader did not return valid tokens. Re-authorize and try again.")
+    _oauth_session.update({
+        "connected": True,
+        "access_token": token_data["accessToken"],
+        "refresh_token": token_data["refreshToken"],
+        "expires_in": token_data.get("expiresIn"),
+    })
+    return HTMLResponse(
+        "<h2>REZA CAPITAL: cTrader authorization received</h2>"
+        "<p>OAuth token exchange succeeded. Tokens are not displayed.</p>"
+        "<p>This is only the authorization stage. Account listing and live market data are not connected yet.</p>"
+        "<p>You may close this page and return to the REZA CAPITAL backend.</p>"
+    )
+
+@app.get("/api/ctrader/connection")
+def ctrader_connection():
+    return {
+        "connected": bool(_oauth_session["connected"]),
+        "token_in_memory": bool(_oauth_session["access_token"]),
+        "account_data_connected": False,
+        "market_data_connected": False,
+        "trading_execution": False,
+        "notice": "Connection state only. Tokens are never returned. Restarting the service clears this temporary session.",
     }
