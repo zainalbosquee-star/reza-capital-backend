@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 CTRADER_REDIRECT_URI = os.getenv(
     "CTRADER_REDIRECT_URI",
     "https://reza-capital-backend.ethiodeploy.xyz/ctrader/callback",
@@ -107,7 +107,7 @@ def status():
         "ai_provider_connected": False,
         "manual_observation_endpoint": True,
         "trading_execution": False,
-        "notice": "OAuth token is held in memory and is lost on restart. Account listing is available as a read-only test. No trading actions are available.",
+        "notice": "OAuth token is held in memory and is lost on restart. Read-only account snapshot endpoint is available. No trading actions are available.",
     }
 
 @app.get("/api/team")
@@ -238,4 +238,32 @@ def ctrader_accounts():
         )
     payload["read_only"] = True
     payload["trading_execution"] = False
+    return payload
+
+
+@app.get("/api/ctrader/account-snapshot")
+def ctrader_account_snapshot():
+    """Read-only balance/equity/open-position snapshot from cTrader."""
+    if not _oauth_session.get("access_token"):
+        raise HTTPException(status_code=409, detail="cTrader OAuth is not active in this running service. Start a fresh authorization first.")
+    selected = os.getenv("CTRADER_ACCOUNT_ID", "").strip()
+    if not selected:
+        raise HTTPException(status_code=503, detail="CTRADER_ACCOUNT_ID must contain the Propanium trader login ID.")
+    worker = Path(__file__).with_name("ctrader_snapshot_worker.py")
+    if not worker.exists():
+        raise HTTPException(status_code=500, detail="ctrader_snapshot_worker.py is missing from the deployment.")
+    env = os.environ.copy()
+    env["CTRADER_ACCESS_TOKEN_ONESHOT"] = _oauth_session["access_token"]
+    try:
+        result = subprocess.run([sys.executable, str(worker)], capture_output=True, text=True, timeout=45, env=env, check=False)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="cTrader account snapshot request timed out.")
+    try:
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise HTTPException(status_code=502, detail="cTrader snapshot worker did not return valid JSON. Check deployment logs.")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise HTTPException(status_code=502, detail=payload.get("error", "cTrader account snapshot failed."))
+    if str(payload.get("account", {}).get("trader_login")) != selected:
+        raise HTTPException(status_code=409, detail="Returned account does not match CTRADER_ACCOUNT_ID.")
     return payload
