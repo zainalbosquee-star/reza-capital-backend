@@ -1,5 +1,9 @@
 import os
 import secrets
+import json
+import subprocess
+import sys
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlencode
@@ -10,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 CTRADER_REDIRECT_URI = os.getenv(
     "CTRADER_REDIRECT_URI",
     "https://reza-capital-backend.ethiodeploy.xyz/ctrader/callback",
@@ -95,7 +99,7 @@ def health():
 def status():
     return {
         "backend": "online",
-        "deployment_mode": "ctrader_oauth_read_only_prototype",
+        "deployment_mode": "ctrader_read_only_account_list_test",
         "broker_connection": "oauth_authorized_in_memory" if _oauth_session["connected"] else "not_connected",
         "ctrader_oauth_callback": True,
         "live_market_data": False,
@@ -103,7 +107,7 @@ def status():
         "ai_provider_connected": False,
         "manual_observation_endpoint": True,
         "trading_execution": False,
-        "notice": "OAuth authorization only. Tokens are held in memory and are lost when the service restarts. No trading actions are available.",
+        "notice": "OAuth token is held in memory and is lost on restart. Account listing is available as a read-only test. No trading actions are available.",
     }
 
 @app.get("/api/team")
@@ -199,3 +203,39 @@ def ctrader_connection():
         "trading_execution": False,
         "notice": "Connection state only. Tokens are never returned. Restarting the service clears this temporary session.",
     }
+
+
+@app.get("/api/ctrader/accounts")
+def ctrader_accounts():
+    """Fetch granted cTrader accounts through the official Open API SDK; read-only."""
+    if not _oauth_session.get("access_token"):
+        raise HTTPException(status_code=409, detail="cTrader OAuth is not active in this running service. Start a fresh authorization first.")
+    client_id, client_secret = ctrader_credentials()
+    worker = Path(__file__).with_name("ctrader_worker.py")
+    if not worker.exists():
+        raise HTTPException(status_code=500, detail="ctrader_worker.py is missing from the deployment.")
+    env = os.environ.copy()
+    env["CTRADER_ACCESS_TOKEN_ONESHOT"] = _oauth_session["access_token"]
+    try:
+        result = subprocess.run(
+            [sys.executable, str(worker)],
+            capture_output=True, text=True, timeout=35, env=env, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="cTrader account-list request timed out.")
+    try:
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        # Never return subprocess environment or token values to the caller.
+        raise HTTPException(status_code=502, detail="cTrader worker did not return a valid response. Check deployment logs.")
+    if result.returncode != 0 or not payload.get("ok"):
+        raise HTTPException(status_code=502, detail=payload.get("error", "cTrader account-list request failed."))
+    selected = os.getenv("CTRADER_ACCOUNT_ID", "").strip()
+    if selected:
+        payload["selected_account_found"] = any(
+            str(item.get("ctidTraderAccountId")) == selected or str(item.get("traderLogin")) == selected
+            for item in payload.get("accounts", [])
+        )
+    payload["read_only"] = True
+    payload["trading_execution"] = False
+    return payload
