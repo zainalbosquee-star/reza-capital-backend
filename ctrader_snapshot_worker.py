@@ -1,6 +1,4 @@
-"""Read-only cTrader account snapshot worker for REZA CAPITAL.
-Fetches trader balance, current positions and pending orders. No trade requests exist.
-"""
+"""Read-only cTrader account snapshot worker for REZA CAPITAL. Fetches trader balance, current positions and pending orders. No trade requests exist. """
 import json
 import os
 import sys
@@ -14,6 +12,7 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOATraderReq, ProtoOATraderRes,
     ProtoOAReconcileReq, ProtoOAReconcileRes,
     ProtoOAGetPositionUnrealizedPnLReq, ProtoOAGetPositionUnrealizedPnLRes,
+    ProtoOAErrorRes,
 )
 from twisted.internet import reactor
 
@@ -34,6 +33,10 @@ def emit(data, code=0):
 
 if not all((CLIENT_ID, CLIENT_SECRET, ACCESS_TOKEN, SELECTED_LOGIN)):
     emit({"ok": False, "error": "Missing required cTrader configuration or selected account."}, 2)
+    raise SystemExit(2)
+
+if ENVIRONMENT not in ("demo", "live"):
+    emit({"ok": False, "error": "CTRADER_ENV must be exactly 'demo' or 'live'."}, 2)
     raise SystemExit(2)
 
 host = EndPoints.PROTOBUF_LIVE_HOST if ENVIRONMENT == "live" else EndPoints.PROTOBUF_DEMO_HOST
@@ -126,6 +129,12 @@ def on_message(_client, message):
         return
     try:
         t = message.payloadType
+        if t == ProtoOAErrorRes().payloadType:
+            error = Protobuf.extract(message)
+            code = getattr(error, "errorCode", "UNKNOWN")
+            description = getattr(error, "description", "")
+            fail(f"cTrader API error {code}: {description or 'No description supplied'}")
+            return
         if t == ProtoOAApplicationAuthRes().payloadType:
             req = ProtoOAGetAccountListByAccessTokenReq()
             req.accessToken = ACCESS_TOKEN
