@@ -1,5 +1,8 @@
 import os
 import secrets
+import hmac
+import hashlib
+import time
 import json
 import subprocess
 import sys
@@ -14,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 CTRADER_REDIRECT_URI = os.getenv(
     "CTRADER_REDIRECT_URI",
     "https://reza-capital-backend.ethiodeploy.xyz/ctrader/callback",
@@ -22,9 +25,8 @@ CTRADER_REDIRECT_URI = os.getenv(
 CTRADER_AUTH_URL = "https://id.ctrader.com/my/settings/openapi/grantingaccess/"
 CTRADER_TOKEN_URL = "https://openapi.ctrader.com/apps/token"
 
-# Temporary in-process OAuth state/token storage for initial connection testing.
-# Tokens are deliberately never returned by API responses.
-_pending_states = set()
+# OAuth state is signed with the cTrader client secret so it survives host
+# restarts/sleep between authorization start and callback. Tokens remain in memory.
 _oauth_session = {"connected": False, "access_token": None, "refresh_token": None, "expires_in": None}
 
 app = FastAPI(
@@ -67,6 +69,38 @@ class ManualObservation(BaseModel):
     timeframe: str = Field(default="M15", max_length=10)
     observed_at: Optional[str] = Field(default=None, max_length=80)
     notes: str = Field(min_length=1, max_length=5000)
+
+
+def make_oauth_state():
+    """Create a short-lived, tamper-evident OAuth state without process memory."""
+    _, client_secret = ctrader_credentials()
+    issued_at = str(int(time.time()))
+    nonce = secrets.token_urlsafe(24)
+    message = f"{issued_at}.{nonce}".encode("utf-8")
+    signature = hmac.new(client_secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return f"{issued_at}.{nonce}.{signature}"
+
+
+def validate_oauth_state(state: str) -> bool:
+    """Validate signed OAuth state; valid for 10 minutes."""
+    try:
+        issued_at, nonce, supplied_signature = state.split(".", 2)
+        issued = int(issued_at)
+    except (ValueError, AttributeError):
+        return False
+
+    now = int(time.time())
+    if issued > now + 60 or now - issued > 600 or not nonce:
+        return False
+
+    try:
+        _, client_secret = ctrader_credentials()
+    except HTTPException:
+        return False
+
+    message = f"{issued_at}.{nonce}".encode("utf-8")
+    expected = hmac.new(client_secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(supplied_signature, expected)
 
 
 def ctrader_credentials():
@@ -142,8 +176,7 @@ def manual_observation(observation: ManualObservation):
 @app.get("/api/ctrader/connect-url")
 def ctrader_connect_url():
     client_id, _ = ctrader_credentials()
-    state = secrets.token_urlsafe(32)
-    _pending_states.add(state)
+    state = make_oauth_state()
     params = {
         "client_id": client_id,
         "redirect_uri": CTRADER_REDIRECT_URI,
@@ -160,9 +193,8 @@ async def ctrader_callback(code: Optional[str] = Query(default=None), state: Opt
             f"<h2>cTrader authorization was not completed</h2><p>{error}: {error_description or 'No details provided'}</p>",
             status_code=400,
         )
-    if not code or not state or state not in _pending_states:
-        raise HTTPException(status_code=400, detail="Missing or invalid OAuth code/state. Start again from the backend connect URL.")
-    _pending_states.discard(state)
+    if not code or not state or not validate_oauth_state(state):
+        raise HTTPException(status_code=400, detail="Missing, expired, or invalid OAuth state. Generate a fresh connect URL and complete authorization within 10 minutes.")
     client_id, client_secret = ctrader_credentials()
     params = {
         "grant_type": "authorization_code",
